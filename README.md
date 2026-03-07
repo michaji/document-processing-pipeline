@@ -156,8 +156,7 @@ document-processing-pipeline/
 │   ├── module_architecture.md         # Detailed extraction module design
 │   ├── workflow_engine_design.md      # DAG engine + parallelism model
 │   ├── review_queue_design.md         # Queue data model & API design
-│   ├── monitoring_runbook.md          # Alert runbook & troubleshooting
-│   └── operational_assessment.md      # End-to-end operational review
+│   └── monitoring_runbook.md          # Alert runbook & troubleshooting
 ├── tests/
 │   ├── unit/test_extraction.py        # Extraction module unit tests
 │   ├── integration/test_workflow.py   # Workflow executor integration tests
