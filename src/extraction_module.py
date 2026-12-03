@@ -18,12 +18,13 @@ import time
 import random
 import logging
 import threading
+import re
 from enum import Enum
 from typing import Dict, Any, Optional, Tuple, List
 from datetime import datetime, timezone
 
 import pandas as pd
-import groq
+from anthropic import Anthropic
 from dotenv import load_dotenv
 
 from src.infrastructure import redis_client, SessionLocal, DocumentMetadata
@@ -32,6 +33,13 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 SCHEMA_VERSION = "1.0"
+DEFAULT_ANTHROPIC_MODELS = [
+    "claude-sonnet-4-6",
+    "claude-sonnet-4-20250514",
+    "claude-sonnet-4-5-20250929",
+    "claude-haiku-4-5-20251001",
+    "claude-opus-4-6",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -213,9 +221,12 @@ class ExtractionModule:
         
         if not self.use_mock_llm:
             try:
-                self.groq_client = groq.Groq() # Relies on GROQ_API_KEY env var
+                api_key = os.getenv("ANTHROPIC_API_KEY")
+                if not api_key:
+                    raise ValueError("ANTHROPIC_API_KEY is not set")
+                self.anthropic_client = Anthropic(api_key=api_key)
             except Exception as e:
-                logger.warning(f"Failed to initialize Groq client: {e}. Falling back to mock LLM.")
+                logger.warning(f"Failed to initialize Anthropic client: {e}. Falling back to mock LLM.")
                 self.use_mock_llm = True
 
         os.makedirs(f"{output_dir}/json", exist_ok=True)
@@ -357,7 +368,7 @@ class ExtractionModule:
                 "currency_source": "AI",
             }
         
-        # Real LLM call using Groq API
+        # Real LLM call using Anthropic Claude API
         prompt = f"""
 Extract information from the provided {document_type} document.
 Output ONLY a valid JSON object. For every field extracted, include:
@@ -379,15 +390,65 @@ that are genuinely absent):
 Document content:
 {payload.decode('utf-8', errors='ignore')[:4000]}
 """
-        response = self.groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-            temperature=0.0,
-        )
-        
-        content = response.choices[0].message.content
-        return json.loads(content)
+        model_candidates = self._resolve_anthropic_models()
+        last_exc = None
+
+        for model in model_candidates:
+            try:
+                response = self.anthropic_client.messages.create(
+                    model=model,
+                    max_tokens=int(os.getenv("ANTHROPIC_MAX_TOKENS", "2048")),
+                    temperature=float(os.getenv("ANTHROPIC_TEMPERATURE", "0.0")),
+                    messages=[{"role": "user", "content": prompt}],
+                )
+                content = self._extract_anthropic_text(response)
+                return self._parse_json_response(content)
+            except Exception as exc:
+                last_exc = exc
+                err_text = str(exc).lower()
+                if "not_found" in err_text or "model" in err_text and "not found" in err_text:
+                    logger.warning("Anthropic model '%s' unavailable; trying next candidate.", model)
+                    continue
+                raise
+
+        raise last_exc
+
+    def _resolve_anthropic_models(self) -> List[str]:
+        configured_model = os.getenv("ANTHROPIC_MODEL", "").strip()
+        candidates: List[str] = []
+        if configured_model:
+            candidates.append(configured_model)
+        for default_model in DEFAULT_ANTHROPIC_MODELS:
+            if default_model not in candidates:
+                candidates.append(default_model)
+        return candidates
+
+    def _extract_anthropic_text(self, response: Any) -> str:
+        content_parts: List[str] = []
+        for block in getattr(response, "content", []):
+            if getattr(block, "type", None) == "text":
+                text = getattr(block, "text", "")
+                if text:
+                    content_parts.append(text)
+        return "\n".join(content_parts).strip()
+
+    def _parse_json_response(self, content: str) -> Dict[str, Any]:
+        # Remove markdown code fences if the model wraps JSON.
+        stripped = content.strip()
+        if stripped.startswith("```"):
+            stripped = re.sub(r"^```(?:json)?", "", stripped, flags=re.IGNORECASE).strip()
+            if stripped.endswith("```"):
+                stripped = stripped[:-3].strip()
+
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            # Fallback: extract first JSON object from mixed text.
+            start = stripped.find("{")
+            end = stripped.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                return json.loads(stripped[start:end + 1])
+            raise
 
     def _apply_corrections(self, extracted: Dict, corrections: Dict, audit: List) -> Dict:
         """

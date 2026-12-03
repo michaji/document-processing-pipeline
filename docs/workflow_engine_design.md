@@ -178,7 +178,7 @@ If a workflow exceeds `max_attempts` for a critical step and has no further retr
 |---|---|
 | **Redis** | Distributed rate-limit counters, checkpoint store for mid-workflow recovery, distributed idempotency keys with TTL |
 | **PostgreSQL** | Long-term audit trail persistence, document metadata, workflow execution history for compliance reporting |
-| **Groq (LLM)** | Invoked inside the `extract` step via `ExtractionModule._llm_extract()`, rate-limited via `TokenBucketRateLimiter` |
+| **Anthropic Claude (LLM)** | Invoked inside the `extract` step via `ExtractionModule._llm_extract()`, rate-limited via `TokenBucketRateLimiter` |
 | **ThreadPoolExecutor** | Step-level and document-level parallelism with Python's GIL releasing for I/O-bound LLM/API work |
 
 ---

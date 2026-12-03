@@ -35,6 +35,7 @@ export default function App() {
     const [isLoading, setIsLoading] = useState(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const [uploadMsg, setUploadMsg] = useState<string | null>(null);
 
     const fetchQueueAndStats = async () => {
         setIsLoading(true);
@@ -175,6 +176,7 @@ export default function App() {
 
         setIsLoading(true);
         setErrorMsg(null);
+        setUploadMsg(null);
         try {
             const res = await fetch(`${API_URL}/upload`, {
                 method: "POST",
@@ -184,6 +186,9 @@ export default function App() {
                 const data = await res.json();
                 throw new Error(data.detail || "Upload failed");
             }
+            const data = await res.json();
+            const suffix = data.ocr_enabled ? " OCR auto-fallback is enabled for scanned/image PDFs." : "";
+            setUploadMsg(`${data.message || "Upload queued."}${suffix}`);
             // Wait a few seconds for background LLM processing, then refresh
             setTimeout(fetchQueueAndStats, 5000);
         } catch (err: any) {
@@ -256,6 +261,21 @@ export default function App() {
                     {errorMsg && (
                         <div className="error-banner" role="alert">
                             <AlertCircle size={16} /> {errorMsg}
+                        </div>
+                    )}
+                    {uploadMsg && (
+                        <div className="success-banner" role="status" style={{
+                            background: 'rgba(16, 185, 129, 0.12)',
+                            color: '#10b981',
+                            border: '1px solid rgba(16, 185, 129, 0.35)',
+                            borderRadius: '10px',
+                            padding: '10px 12px',
+                            marginBottom: '10px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px'
+                        }}>
+                            <CheckCircle size={16} /> {uploadMsg}
                         </div>
                     )}
                     <div className="queue-list" role="listbox" aria-label="Document Queue">

@@ -5,6 +5,7 @@ Implements the Review Queue Manager with atomic claims, correction tracking, and
 
 import uuid
 import logging
+import os
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional
 from sqlalchemy import update, and_, desc, asc, func
@@ -202,10 +203,52 @@ class ReviewQueueManager:
                 session.rollback()
                 return False
 
+    def revert_stale_claims(self, claim_timeout_minutes: int = 30) -> int:
+        """
+        Reverts CLAIMED items back to PENDING if they haven't been submitted
+        within claim_timeout_minutes. Returns count of reverted items.
+        Watchdog to prevent items from disappearing when user doesn't submit.
+        """
+        if not self._session_maker:
+            return 0
+
+        with self._session_maker() as session:
+            try:
+                now = self._get_utc_now()
+                stale_time = now - timedelta(minutes=claim_timeout_minutes)
+                
+                stmt = (
+                    update(ReviewItem)
+                    .where(
+                        and_(
+                            ReviewItem.status == "CLAIMED",
+                            ReviewItem.updated_at < stale_time
+                        )
+                    )
+                    .values(
+                        status="PENDING",
+                        assigned_to=None,
+                        updated_at=now
+                    )
+                )
+                result = session.execute(stmt)
+                session.commit()
+                reverted = result.rowcount
+                if reverted > 0:
+                    logger.info(f"Reverted {reverted} stale claimed items back to PENDING status.")
+                return reverted
+            except Exception as e:
+                logger.error(f"Failed to revert stale claims: {e}")
+                session.rollback()
+                return 0
+
     def get_queue_stats(self) -> Dict[str, Any]:
         """Returns SLA, queue depth, and metrics for the dashboard."""
         if not self._session_maker:
             return {}
+
+        # Revert any stale claims before computing stats
+        self.revert_stale_claims(claim_timeout_minutes=int(os.getenv("REVIEW_CLAIM_TIMEOUT_MINUTES", "30")))
 
         with self._session_maker() as session:
             try:

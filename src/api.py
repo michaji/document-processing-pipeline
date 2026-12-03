@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, UploadFile, File, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timezone, timedelta
 import os
 import glob
@@ -50,6 +50,8 @@ class SubmitReviewRequest(BaseModel):
 
 @app.get("/api/queue")
 def get_queue(limit: int = 50, offset: int = 0):
+    # Watchdog: revert any stale CLAIMED items back to PENDING before serving queue
+    queue_manager.revert_stale_claims(claim_timeout_minutes=int(os.getenv("REVIEW_CLAIM_TIMEOUT_MINUTES", "30")))
     items = queue_manager.get_pending_items(limit, offset)
     result = []
     
@@ -139,27 +141,81 @@ def get_health():
     return sla_monitor.get_status()
 
 
-def _process_document_background(clean_id: str, filepath: str):
-    """Background task to run the document through the pipeline."""
+def _extract_pdf_text(filepath: str) -> str:
+    """Extract selectable text from a PDF using PyMuPDF."""
     import fitz  # PyMuPDF
-    import time
-    
-    text = ""
+
+    chunks: List[str] = []
+    pdf_document = fitz.open(filepath)
     try:
-        # Extract text from PDF
-        pdf_document = fitz.open(filepath)
         for page in pdf_document:
-            text += page.get_text() + "\n"
+            chunks.append(page.get_text() or "")
+    finally:
         pdf_document.close()
+    return "\n".join(chunks)
+
+
+def _extract_pdf_text_with_ocr(filepath: str) -> Tuple[str, int]:
+    """OCR fallback for scanned/image-only PDFs."""
+    import pytesseract  # type: ignore[import-not-found]
+    from pdf2image import convert_from_path  # type: ignore[import-not-found]
+
+    tesseract_cmd = os.getenv("TESSERACT_CMD")
+    if tesseract_cmd:
+        pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+
+    dpi = int(os.getenv("OCR_DPI", "300"))
+    max_pages = int(os.getenv("OCR_MAX_PAGES", "10"))
+    poppler_path = os.getenv("POPPLER_PATH")
+    pages = convert_from_path(filepath, dpi=dpi, poppler_path=poppler_path)
+    if max_pages > 0:
+        pages = pages[:max_pages]
+
+    chunks: List[str] = []
+    for page_image in pages:
+        chunks.append(pytesseract.image_to_string(page_image) or "")
+    return "\n".join(chunks), len(pages)
+
+
+def _process_document_background(clean_id: str, filepath: str):
+    """Background task to run the document through the pipeline with OCR fallback."""
+
+    text = ""
+    ocr_used = False
+    min_text_chars = int(os.getenv("OCR_MIN_TEXT_CHARS", "60"))
+
+    try:
+        text = _extract_pdf_text(filepath)
     except Exception as e:
         logger.error(f"Failed to parse PDF {filepath}: {e}")
+        return
+
+    if len(text.strip()) < min_text_chars:
+        logger.info(
+            "Low selectable text detected for %s (%d chars). Triggering OCR fallback.",
+            clean_id,
+            len(text.strip()),
+        )
+        try:
+            ocr_text, pages_ocrd = _extract_pdf_text_with_ocr(filepath)
+            if len(ocr_text.strip()) > len(text.strip()):
+                text = ocr_text
+                ocr_used = True
+                logger.info("OCR succeeded for %s (%d page(s) processed).", clean_id, pages_ocrd)
+            else:
+                logger.warning("OCR produced no better text for %s; continuing with original extraction.", clean_id)
+        except Exception as ocr_exc:
+            logger.warning("OCR fallback failed for %s: %s", clean_id, ocr_exc)
+
+    if not text.strip():
+        logger.error("No text could be extracted from %s after OCR fallback.", clean_id)
         return
 
     from src.workflow_executor import build_invoice_pipeline, WorkflowExecutor
     wf = build_invoice_pipeline()
     executor = WorkflowExecutor()
     
-    logger.info(f"Starting pipeline execution for {clean_id}...")
+    logger.info("Starting pipeline execution for %s (ocr_used=%s)...", clean_id, ocr_used)
     try:
         executor.execute(
             workflow=wf,
@@ -189,22 +245,59 @@ async def upload_document(background_tasks: BackgroundTasks, file: UploadFile = 
         
     background_tasks.add_task(_process_document_background, clean_id, filepath)
     
-    return {"status": "success", "message": f"{file.filename} queued for processing"}
+    return {
+        "status": "success",
+        "message": f"{file.filename} queued for processing",
+        "ocr_enabled": True,
+        "ocr_mode": "auto_fallback"
+    }
 
 @app.get("/api/documents/{document_id}")
 def get_document(document_id: str):
-    """Serve the PDF file for previewing in the UI."""
-    # First check uploads dir
+    """Serve PDF or image file for previewing in the UI."""
+    import re
+    # First check uploads dir for PDF
     up_path = f"uploads/{document_id}.pdf"
     if os.path.exists(up_path):
         return FileResponse(up_path, media_type="application/pdf")
         
-    # Then check sample_data 
+    # Then check sample_data for PDF documents
     matches = glob.glob(f"sample_data/documents/{document_id}*.pdf")
     if matches:
         return FileResponse(matches[0], media_type="application/pdf")
+    
+    # Check for scanned receipt images (JPG, PNG, etc.)
+    # Handle document IDs like "scanned_receipt_X00016469612_timestamp_N"
+    image_base = document_id
+    if "scanned_receipt_" in document_id:
+        # Extract the image name from between "scanned_receipt_" and the next underscore+timestamp
+        match = re.search(r'scanned_receipt_([A-X0-9]+)_', document_id)
+        if match:
+            image_base = match.group(1)
+    
+    image_exts = ['.jpg', '.jpeg', '.png', '.gif']
+    
+    # Try by exact document_id first, then by extracted image base
+    for base_name in [document_id, image_base]:
+        for ext in image_exts:
+            img_path = f"sample_data/scanned_receipts_images/{base_name}{ext}"
+            if os.path.exists(img_path):
+                media_type = f"image/{ext.lstrip('.')}"
+                if ext == '.jpg':
+                    media_type = "image/jpeg"
+                return FileResponse(img_path, media_type=media_type)
         
-    # As fallback, just return 404
+        # Also glob for files starting with base_name
+        matches = glob.glob(f"sample_data/scanned_receipts_images/{base_name}*")
+        for match in matches:
+            if any(match.lower().endswith(e) for e in image_exts):
+                ext_used = os.path.splitext(match)[1].lower()
+                media_type = f"image/{ext_used.lstrip('.')}"
+                if ext_used == '.jpg':
+                    media_type = "image/jpeg"
+                return FileResponse(match, media_type=media_type)
+        
+    # As fallback, return 404
     raise HTTPException(status_code=404, detail="Document not found for preview")
 
 
