@@ -1,6 +1,6 @@
 # Document Processing Pipeline
 
-An AI-powered, production-grade document processing platform designed to extract structured financial data from raw documents at scale — targeting **5,000 documents/hour** peak throughput.
+A prototype AI-powered document processing platform for extracting structured financial data from raw documents. Its design target is **5,000 documents/hour** peak throughput; this is not a measured result.
 
 ---
 
@@ -23,7 +23,7 @@ An AI-powered, production-grade document processing platform designed to extract
 
 ## Overview
 
-This pipeline takes raw PDF or document payloads, runs them through an LLM-powered extraction engine (backed by [Groq](https://groq.com/)), validates the extracted financial fields, routes low-confidence results to a human review queue, and produces dual-format output (JSON + Parquet). A React-based review dashboard lets human operators audit and correct extracted data.
+This pipeline takes raw PDF or document payloads, runs them through an LLM-powered extraction engine (backed by [Anthropic Claude](https://www.anthropic.com/)), validates the extracted financial fields, routes low-confidence results to a human review queue, and produces dual-format output (JSON + Parquet). A React-based review dashboard lets human operators audit and correct extracted data.
 
 
 ![DocAI Studio - Human Review Dashboard](docs/images/dashboard-screenshot.png)
@@ -156,19 +156,13 @@ document-processing-pipeline/
 │   ├── module_architecture.md         # Detailed extraction module design
 │   ├── workflow_engine_design.md      # DAG engine + parallelism model
 │   ├── review_queue_design.md         # Queue data model & API design
-│   ├── monitoring_runbook.md          # Alert runbook & troubleshooting
-│   └── operational_assessment.md      # End-to-end operational review
+│   └── monitoring_runbook.md          # Alert runbook & troubleshooting
 ├── tests/
 │   ├── unit/test_extraction.py        # Extraction module unit tests
 │   ├── integration/test_workflow.py   # Workflow executor integration tests
 │   ├── performance/test_performance.py # Throughput & latency tests
 │   ├── quality/test_data_quality.py   # Output quality & schema tests
 │   └── ui/test_ui.py                  # UI/API contract tests
-├── output/
-│   ├── json/                   # Processed document JSON outputs
-│   └── parquet/                # Processed document Parquet outputs
-├── uploads/                    # Uploaded PDFs pending processing
-├── sample_data/                # Sample documents & UI stub data
 ├── requirements.txt
 └── conftest.py
 ```
@@ -177,11 +171,12 @@ document-processing-pipeline/
 
 ## Prerequisites
 
-- Python 3.10+
+- Python 3.11+
 - Node.js 18+
-- PostgreSQL (default port `5431`)
+- PostgreSQL (this app defaults to port `5431`; PostgreSQL itself usually listens on `5432`)
 - Redis (default port `6379`)
-- A [Groq API key](https://console.groq.com/) for LLM extraction
+- An [Anthropic API key](https://console.anthropic.com/) for LLM extraction
+- [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) and [Poppler](https://poppler.freedesktop.org/), for scanned or image-only PDFs. These are system programs that `pip install` does not provide. Add them to your `PATH`, or set `TESSERACT_CMD` and `POPPLER_PATH` (see below). Without them, OCR fails with only a logged warning.
 
 ---
 
@@ -190,8 +185,8 @@ document-processing-pipeline/
 Create a `.env` file at the project root:
 
 ```env
-# Groq LLM
-GROQ_API_KEY=your_groq_api_key_here
+# Anthropic Claude
+ANTHROPIC_API_KEY=your_anthropic_api_key_here
 
 # PostgreSQL
 POSTGRES_HOST=localhost
@@ -204,8 +199,30 @@ POSTGRES_DB=postgres
 REDIS_HOST=localhost
 REDIS_PORT=6379
 REDIS_DB=0
-REDIS_PASSWORD=          # leave blank if no auth
+# Leave blank if no auth. Keep comments on their own line:
+# a comment after an empty value is read as the password.
+REDIS_PASSWORD=
 ```
+
+> **Without `ANTHROPIC_API_KEY`, the extractor falls back to mock data.** The only notice is a log warning, and uploaded documents get made-up values (such as vendor "Acme Corp") that look like real extractions.
+
+### Optional Settings
+
+Add any of these to `.env` to override the defaults. Omit the ones you don't need rather than leaving them blank.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ANTHROPIC_MODEL` | unset | Model to try first, before the built-in fallback list in `src/extraction_module.py` |
+| `ANTHROPIC_MAX_TOKENS` | `2048` | Maximum tokens in each LLM response |
+| `ANTHROPIC_TEMPERATURE` | `0.0` | LLM sampling temperature |
+| `REDIS_TTL_SECONDS` | `7776000` (90 days) | Expiry for idempotency records and workflow checkpoints in Redis |
+| `POSTGRES_POOL_SIZE` | `10` | SQLAlchemy connection pool size |
+| `REVIEW_CLAIM_TIMEOUT_MINUTES` | `30` | Age at which a claimed review item returns to PENDING |
+| `TESSERACT_CMD` | unset (uses `PATH`) | Full path to the Tesseract executable |
+| `POPPLER_PATH` | unset (uses `PATH`) | Folder containing the Poppler executables |
+| `OCR_MIN_TEXT_CHARS` | `60` | OCR runs when a PDF has fewer selectable characters than this |
+| `OCR_DPI` | `300` | Resolution used to render pages for OCR |
+| `OCR_MAX_PAGES` | `10` | Maximum pages to OCR (`0` for no limit) |
 
 > If Redis is unavailable, the system falls back to an in-memory idempotency store automatically.
 > If PostgreSQL is unavailable, the review queue manager disables gracefully.
@@ -269,6 +286,7 @@ The dashboard will be available at `http://localhost:5173`.
 | `GET` | `/api/health` | System health status and active alert count |
 | `POST` | `/api/upload` | Upload a PDF for end-to-end extraction and queueing |
 | `GET` | `/api/documents/{id}` | Retrieve a processed document PDF for preview |
+| `POST` | `/api/seed` | Add demo items to the review queue (`?count=`, default 10; requires PostgreSQL) |
 
 ---
 
@@ -292,7 +310,7 @@ The test suite covers:
 |---|---|---|
 | Unit | `tests/unit/test_extraction.py` | Idempotency, state machine, field locking, circuit breaker, retry logic |
 | Integration | `tests/integration/test_workflow.py` | End-to-end DAG execution, parallel branches, conditional routing |
-| Performance | `tests/performance/test_performance.py` | Throughput benchmarks (≥ 4,500 docs/hr target) |
+| Performance | `tests/performance/test_performance.py` | Throughput check against the 4,500 docs/hr design target, using the mock LLM (does not measure real extraction throughput) |
 | Quality | `tests/quality/test_data_quality.py` | Output schema validation, confidence scoring |
 | UI | `tests/ui/test_ui.py` | API contract tests for the dashboard endpoints |
 
@@ -310,15 +328,15 @@ Extracted financial fields include: `invoice_number`, `vendor_name`, `invoice_da
 
 ### Dashboard Spec (`configs/dashboard_spec.yaml`)
 
-Grafana-compatible panel specifications for production monitoring dashboards.
+Grafana-compatible panel specifications for monitoring dashboards.
 
 ---
 
 ## SLA Definitions
 
-Defined in `configs/sla_definitions.yaml` and enforced in real-time by `src/monitoring.py`:
+The values below are design targets, not measured results. They are listed in `configs/sla_definitions.yaml`, and `src/monitoring.py` applies the same thresholds to whatever metrics are recorded. The API currently records only review queue depth and SLA breach rate.
 
-| Metric | Threshold | Severity | Window |
+| Metric | Design target | Severity | Window |
 |---|---|---|---|
 | P95 processing latency | < 30 seconds | Critical | 5 min |
 | Throughput | > 4,500 docs/hour | Warning | 15 min |

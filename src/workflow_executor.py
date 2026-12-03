@@ -7,7 +7,7 @@ Key capabilities:
   - Full DAG validation with cycle detection (Kahn's algorithm)
   - True parallel execution of independent branches via ThreadPoolExecutor
   - Step-level and document-level concurrency control (semaphores)
-  - Token-bucket rate limiter for external API calls (e.g. Groq/LLM)
+    - Token-bucket rate limiter for external API calls (e.g. Claude/LLM)
   - Conditional routing predicates on edges
   - Fan-out / fan-in semantics (map → reduce)
   - Workflow-level SLA timeout (5-min default)
